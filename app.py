@@ -110,25 +110,77 @@ if page=="Home":
     st.markdown("**Explore the dashboard:** Air Quality Monitoring addresses Objective 1; Environmental Analytics addresses Objective 2; Risk Prediction and Model Performance address Objective 3. This application integrates them for Objective 4.")
 elif page=="Air Quality Monitoring":
     hero("Air Quality Monitoring","Investigate the temporal distribution, seasonal variation and consecutive Elevated episodes.")
-    lo,hi=dates_filter('monitor_range'); h=selected(H,lo,hi); y=selected(Y,lo,hi)
-    if y.empty:st.warning('No labelled rolling observations in this date range. Expand the range.');st.stop()
+    with st.container(border=True):
+        latest_day=H.index.max().date()
+        earliest_day=H.index.min().date()
+        st.caption(f"Latest available historical data: {latest_day:%d %B %Y} · GMT")
+        reporting_date=st.date_input("Reporting date (as of)",value=latest_day,min_value=earliest_day,max_value=latest_day,key='monitor_reporting_date')
+        periods={"24 hours":1,"48 hours":2,"3 days":3,"7 days":7,"14 days":14,"30 days":30,"90 days":90,"180 days":180,"1 year (365 days)":365,"All available data":None}
+        period_choice=st.selectbox("Period",list(periods),index=3,key='monitor_reporting_period')
+        anchor=pd.Timestamp(reporting_date)
+        window_end=anchor+pd.Timedelta(days=1)
+        days=periods[period_choice]
+        requested_start=window_end-pd.Timedelta(days=days) if days is not None else pd.Timestamp(earliest_day)
+        window_start=max(requested_start,pd.Timestamp(earliest_day))
+        st.divider()
+        st.caption("Displayed historical reporting period")
+        st.markdown(f"**{window_start:%d %b %Y} – {anchor:%d %b %Y}**")
+        if requested_start<window_start:
+            st.caption("The selected window begins before the dataset; only available study dates are included.")
+    lo,hi=window_start,window_end
+    h=selected(H,lo,hi); y=selected(Y,lo,hi)
+    if y.empty:st.warning('No labelled rolling observations in this reporting period. Choose a different date or longer period.');st.stop()
     e=episodes(y)
     c=st.columns(4);c[0].metric('Labelled hours',f'{len(y):,}');c[1].metric('Elevated hours',f'{y.elevated.sum():,}');c[2].metric('Elevated share',f'{y.elevated.mean():.1%}');c[3].metric('Mean rolling PM2.5',f'{y.pm25_24h.mean():.1f} µg/m³')
     st.subheader("PM2.5 concentration over time")
     typ=st.radio("Measurement",['Rolling 24-hour PM2.5','Observed hourly PM2.5'],horizontal=True)
-    gran=st.selectbox('Display resolution',['Daily mean','Hourly observations','Monthly mean'])
+    gran=st.selectbox('Display resolution',['Daily mean','Hourly observations','Monthly mean'],index=1 if (hi-lo)<=pd.Timedelta(days=3) else 0,key='monitor_resolution')
     z=(y.pm25_24h if typ.startswith('Rolling') else h.pm25)
     z=z.resample({'Daily mean':'D','Hourly observations':'h','Monthly mean':'MS'}[gran]).mean()
     line=z.rename('concentration').reset_index();line.columns=['dt','concentration']
     # Explicit runs prevent bridging gaps in the line.
     line['run']=line.concentration.isna().cumsum()
     line=line.dropna()
-    c1=alt.Chart(line).mark_line(color=TEAL,strokeWidth=1.7).encode(x=alt.X('dt:T',title=None),y=alt.Y('concentration:Q',title='PM2.5 (µg/m³)'),detail='run:N',tooltip=[alt.Tooltip('dt:T',title='GMT'),alt.Tooltip('concentration:Q',format='.2f',title='PM2.5')])
+    c1=alt.Chart(line).mark_line(color=TEAL,strokeWidth=1.7,point=len(line)<=1).encode(x=alt.X('dt:T',title=None),y=alt.Y('concentration:Q',title='PM2.5 (µg/m³)'),detail='run:N',tooltip=[alt.Tooltip('dt:T',title='GMT'),alt.Tooltip('concentration:Q',format='.2f',title='PM2.5')])
     if typ.startswith('Rolling'):
         rule=alt.Chart(pd.DataFrame({'limit':[LIMIT]})).mark_rule(color=ORANGE,strokeDash=[5,4]).encode(y='limit:Q')
         c1=c1+rule
     chart(c1.properties(height=275))
     st.caption("The reference line is relevant to the rolling 24-hour metric. Daily/monthly summaries average overlapping target values, not independent regulatory daily measurements. Missing periods are not connected.")
+    st.divider()
+    with st.expander("Historical PM2.5 risk predictions",expanded=True):
+        st.caption("Model estimates for held-out dates within the same reporting period. Separate from measured concentrations; no training-period scores are shown.")
+        held_series=R[R.period.isin(['Test','Late check'])].sort_index()
+        period_rows=held_series.loc[(held_series.index>=window_start)&(held_series.index<window_end)]
+        expected_count=int((window_end-window_start)/pd.Timedelta(hours=1))
+        if period_rows.empty:
+            st.warning("No held-out predictions in the selected period. Historical observations are still available above. Held-out predictions start on 1 December 2025.")
+        else:
+            period_probs=predict(X.loc[period_rows.index],B)
+            ts=pd.DataFrame({'dt':period_rows.index,'probability':period_probs,'predicted_class':np.where(period_probs>=CUT,'Elevated','Lower'),'evaluation_period':period_rows.period.to_numpy()})
+            # Separate line segments at missing hours so gaps are never joined.
+            ts['segment']=ts.dt.diff().ne(pd.Timedelta(hours=1)).cumsum()
+            totals=st.columns(3)
+            totals[0].metric("Available predicted hours",f"{len(ts):,} / {expected_count:,}")
+            totals[1].metric("Predicted Elevated hours",f"{int((period_probs>=CUT).sum()):,}")
+            totals[2].metric("Peak estimated risk",f"{float(period_probs.max()):.1%}")
+            if len(ts)<expected_count:
+                st.warning(f"{expected_count-len(ts):,} selected hours have no eligible held-out prediction (training/validation dates, evaluation gaps or missing features). They are not filled or forecast.")
+            st.caption(f"Available prediction timestamps: {period_rows.index.min():%d %b %Y, %H:%M} to {period_rows.index.max():%d %b %Y, %H:%M} GMT.")
+            base=alt.Chart(ts).encode(
+                x=alt.X('dt:T',title='Date and hour (GMT)',scale=alt.Scale(domain=[period_rows.index.min().isoformat(),(period_rows.index.max()+pd.Timedelta(hours=1)).isoformat()],type='utc'),axis=alt.Axis(format='%d %b %H:%M')),
+                y=alt.Y('probability:Q',title='Estimated probability of Elevated PM2.5',scale=alt.Scale(domain=[0,1]),axis=alt.Axis(format='%')),
+                tooltip=[alt.Tooltip('dt:T',title='GMT',format='%d %b %Y %H:%M'),alt.Tooltip('probability:Q',title='Estimated probability',format='.1%'),alt.Tooltip('predicted_class:N',title='Predicted class'),alt.Tooltip('evaluation_period:N',title='Evaluation period')])
+            trace=base.mark_line(color=TEAL,strokeWidth=2).encode(detail='segment:N')
+            points=base.mark_circle(size=26,opacity=.8).encode(color=alt.Color('predicted_class:N',scale=alt.Scale(domain=['Lower','Elevated'],range=[TEAL,ORANGE]),legend=alt.Legend(title='Predicted class')))
+            threshold=alt.Chart(pd.DataFrame({'cutoff':[CUT]})).mark_rule(color=ORANGE,strokeDash=[5,4]).encode(y='cutoff:Q')
+            chart((trace+points+threshold).properties(height=310))
+            st.caption("Historical replay, not a live forecast. Dashed line: the model's 50% classification cut-off. The prediction is risk of the rolling 24-hour PM2.5 average exceeding 15 µg/m³, not a predicted concentration. Historical weather is used; probabilities are not independently calibrated.")
+            if st.checkbox("View hourly prediction results",key="monitor_prediction_table"):
+                result_ts=ts.drop(columns='segment')
+                st.dataframe(result_ts,hide_index=True,use_container_width=True,column_config={'probability':st.column_config.NumberColumn('Estimated probability',format='percent')})
+            download_frame('Download time-series predictions',ts.drop(columns='segment'),'airpulse_prediction_timeseries.csv',False)
+    st.divider()
     c1,c2=st.columns(2)
     with c1:
         st.subheader("Seasonal Elevated rates")
@@ -196,49 +248,6 @@ elif page=="Risk Prediction":
     replay,batch=st.tabs(["Historical replay","Upload hourly CSV"])
     with replay:
         st.caption("Replay uses held-out historical data and observed weather. This is not a live forecast or a validated operational warning service.")
-        st.subheader("Historical PM2.5 Risk Prediction")
-        held_series=R[R.period.isin(['Test','Late check'])].sort_index()
-        # As-of date is derived from the latest eligible prediction, not today's date.
-        reporting_date=held_series.index.max().date()
-        with st.container(border=True):
-            st.metric("Reporting date (as of)",reporting_date.strftime('%d %B %Y'))
-            st.caption("Latest available historical prediction date · GMT")
-            horizon_days=st.selectbox("Period",[1,2,3,7,14,30],index=3,format_func=lambda n:"24 hours" if n==1 else "48 hours" if n==2 else f"{n} days",key='reporting_period')
-            anchor=pd.Timestamp(reporting_date)
-            window_end=anchor+pd.Timedelta(days=1)
-            window_start=window_end-pd.Timedelta(days=horizon_days)
-            st.divider()
-            st.caption("Displayed historical prediction period")
-            st.markdown(f"**{window_start:%d %b %Y} – {anchor:%d %b %Y}**")
-        period_rows=held_series.loc[(held_series.index>=window_start)&(held_series.index<window_end)]
-        expected_count=horizon_days*24
-        if period_rows.empty:
-            st.warning("No complete held-out model inputs in this window. Choose a longer period.")
-        else:
-            period_probs=predict(X.loc[period_rows.index],B)
-            ts=pd.DataFrame({'dt':period_rows.index,'probability':period_probs,'predicted_class':np.where(period_probs>=CUT,'Elevated','Lower'),'evaluation_period':period_rows.period.to_numpy()})
-            # Separate line segments at missing hours so gaps are never joined.
-            ts['segment']=ts.dt.diff().ne(pd.Timedelta(hours=1)).cumsum()
-            totals=st.columns(3)
-            totals[0].metric("Available predicted hours",f"{len(ts):,} / {expected_count:,}")
-            totals[1].metric("Predicted Elevated hours",f"{int((period_probs>=CUT).sum()):,}")
-            totals[2].metric("Peak estimated risk",f"{float(period_probs.max()):.1%}")
-            if len(ts)<expected_count:
-                st.warning(f"{expected_count-len(ts):,} requested hours have no eligible held-out prediction. Missing hours are not filled or forecast.")
-            base=alt.Chart(ts).encode(
-                x=alt.X('dt:T',title='Date and hour (GMT)',scale=alt.Scale(domain=[window_start.isoformat(),(window_end-pd.Timedelta(hours=1)).isoformat()],type='utc'),axis=alt.Axis(format='%d %b %H:%M')),
-                y=alt.Y('probability:Q',title='Estimated probability of Elevated PM2.5',scale=alt.Scale(domain=[0,1]),axis=alt.Axis(format='%')),
-                tooltip=[alt.Tooltip('dt:T',title='GMT',format='%d %b %Y %H:%M'),alt.Tooltip('probability:Q',title='Estimated probability',format='.1%'),alt.Tooltip('predicted_class:N',title='Predicted class'),alt.Tooltip('evaluation_period:N',title='Evaluation period')])
-            trace=base.mark_line(color=TEAL,strokeWidth=2).encode(detail='segment:N')
-            points=base.mark_circle(size=26,opacity=.8).encode(color=alt.Color('predicted_class:N',scale=alt.Scale(domain=['Lower','Elevated'],range=[TEAL,ORANGE]),legend=alt.Legend(title='Predicted class')))
-            threshold=alt.Chart(pd.DataFrame({'cutoff':[CUT]})).mark_rule(color=ORANGE,strokeDash=[5,4]).encode(y='cutoff:Q')
-            chart((trace+points+threshold).properties(height=310))
-            st.caption("Dashed line: the model's 50% classification cut-off. The prediction is risk of the rolling 24-hour PM2.5 average exceeding 15 µg/m³, not a predicted concentration. Historical weather is used; probabilities are not independently calibrated.")
-            with st.expander("View hourly prediction results"):
-                result_ts=ts.drop(columns='segment')
-                st.dataframe(result_ts,hide_index=True,use_container_width=True,column_config={'probability':st.column_config.NumberColumn('Estimated probability',format='percent')})
-            download_frame('Download time-series predictions',ts.drop(columns='segment'),'airpulse_prediction_timeseries.csv',False)
-        st.divider()
         st.subheader("Inspect an individual prediction")
         demo=st.selectbox("Prediction scenario",["Choose any held-out hour","Example • detected Elevated","Example • missed Elevated","Example • correct Lower"])
         if demo=="Choose any held-out hour":
