@@ -14,6 +14,10 @@ from model_inference import load_model,predict,explain
 from analytics import SEASONS,WEATHER,POLLUTANTS,episodes,rates,label_target,spearman
 
 ROOT=Path(__file__).parent
+
+def resource(folder,name):
+    nested=ROOT/folder/name
+    return nested if nested.is_file() else ROOT/name
 TEAL='#087F8C'; NAVY='#14334B'; ORANGE='#C46A24'; GREY='#96ABBA'; LIMIT=15
 st.set_page_config(page_title="AirPulse | Bloomsbury PM2.5",layout="wide",initial_sidebar_state="expanded")
 st.markdown('''<style>
@@ -34,10 +38,10 @@ st.markdown('''<style>
 </style>''',unsafe_allow_html=True)
 @st.cache_data
 def data():
-    read=lambda n:pd.read_csv(ROOT/f'data/{n}.csv.gz',parse_dates=['dt']).set_index('dt').sort_index()
+    read=lambda n:pd.read_csv(resource('data',f'{n}.csv.gz'),parse_dates=['dt']).set_index('dt').sort_index()
     return read('eda_hourly'),label_target(read('rolling_source')),read('features'),read('results')
 H,Y,X,R=data()
-B=load_model(); CUT=B['threshold']
+B=load_model(resource('models','model.json')); CUT=B['threshold']
 
 def sources():
     st.caption("Data: DEFRA UK-AIR (AURN), London Bloomsbury station, Open Government Licence v3.0; Open-Meteo historical weather (ERA5-based reanalysis; attribution as documented in GA1). Historical observations 1 Jan 2024–30 Oct 2026, GMT. Source processing: group GA1; model and reported SHAP: group GA2.")
@@ -179,7 +183,7 @@ elif page=="Environmental Analytics":
     col=next(k for k,v in WEATHER.items() if v==factor)
     d=h[['pm25',col]].dropna().rename(columns={col:'weather'})
     if len(d)>1200:d=d.sample(1200,random_state=8080)
-    chart(alt.Chart(d.reset_index()).mark_circle(color=TEAL,opacity=.35,size=35).encode(x=alt.X('weather:Q',title=factor),y=alt.Y('pm25:Q',title='Observed hourly PM2.5 (µg/m³)'),tooltip=[alt.Tooltip('dt:T'),alt.Tooltip('weather:Q',format='.2f'),alt.Tooltip('pm25:Q',format='.2f')]).properties(height=260))
+    chart(alt.Chart(d.reset_index()).mark_circle(color=TEAL,opacity=.35,size=35).encode(x=alt.X('weather:Q',title=factor),y=alt.Y('pm25:Q',title='Observed hourly PM2.5 (µg/m³)'),tooltip=[alt.Tooltip('dt:T'),alt.Tooltip('weather:Q',format='.2f'),alt.Tooltip('pm25:Q',title='PM2.5 (µg/m³)',format='.2f')]).properties(height=260))
     st.caption('Up to 1,200 complete cases, sampled reproducibly; used for visualisation only.')
     st.divider()
     st.subheader("Model explainability: Logistic Regression")
@@ -192,6 +196,56 @@ elif page=="Risk Prediction":
     replay,batch=st.tabs(["Historical replay","Upload hourly CSV"])
     with replay:
         st.caption("Replay uses held-out historical data and observed weather. This is not a live forecast or a validated operational warning service.")
+        st.subheader("Prediction time series")
+        st.caption("Choose a historical reporting date and how many calendar days to display. All times are GMT.")
+        held_series=R[R.period.isin(['Test','Late check'])].sort_index()
+        first_day=held_series.index.min().date()
+        last_day=held_series.index.max().date()
+        control_date,control_period=st.columns(2)
+        with control_date:
+            reporting_date=st.date_input("Reporting date (as of)",value=last_day,min_value=first_day,max_value=last_day,key='reporting_date')
+        with control_period:
+            horizon_days=st.selectbox("Period",[1,2,3,7,14,30],index=3,format_func=lambda n:f"{n} day" if n==1 else f"{n} days",key='reporting_period')
+        window_direction=st.radio("Display window",["Ending on reporting date","Starting on reporting date (historical replay)"],horizontal=True,key='reporting_direction')
+        anchor=pd.Timestamp(reporting_date)
+        if window_direction=="Ending on reporting date":
+            window_end=anchor+pd.Timedelta(days=1)
+            window_start=window_end-pd.Timedelta(days=horizon_days)
+        else:
+            window_start=anchor
+            window_end=anchor+pd.Timedelta(days=horizon_days)
+            st.info("Forward historical replay scores each hour using the information assumed available at that hour, including observed weather. It is not a multi-day forecast issued on the reporting date.")
+        period_rows=held_series.loc[(held_series.index>=window_start)&(held_series.index<window_end)]
+        st.caption(f"Requested window: {window_start:%d %b %Y, %H:%M} – {window_end-pd.Timedelta(hours=1):%d %b %Y, %H:%M} GMT.")
+        expected_count=horizon_days*24
+        if period_rows.empty:
+            st.warning("No complete held-out model inputs in this window. Choose another reporting date or longer period.")
+        else:
+            period_probs=predict(X.loc[period_rows.index],B)
+            ts=pd.DataFrame({'dt':period_rows.index,'probability':period_probs,'predicted_class':np.where(period_probs>=CUT,'Elevated','Lower'),'evaluation_period':period_rows.period.to_numpy()})
+            # Separate line segments at missing hours so gaps are never joined.
+            ts['segment']=ts.dt.diff().ne(pd.Timedelta(hours=1)).cumsum()
+            totals=st.columns(3)
+            totals[0].metric("Available predicted hours",f"{len(ts):,} / {expected_count:,}")
+            totals[1].metric("Predicted Elevated hours",f"{int((period_probs>=CUT).sum()):,}")
+            totals[2].metric("Peak estimated risk",f"{float(period_probs.max()):.1%}")
+            if len(ts)<expected_count:
+                st.warning(f"{expected_count-len(ts):,} requested hours have no eligible held-out prediction. Missing hours are not filled or forecast.")
+            base=alt.Chart(ts).encode(
+                x=alt.X('dt:T',title='Date and hour (GMT)',scale=alt.Scale(domain=[window_start.isoformat(),(window_end-pd.Timedelta(hours=1)).isoformat()],type='utc'),axis=alt.Axis(format='%d %b %H:%M')),
+                y=alt.Y('probability:Q',title='Estimated probability of Elevated PM2.5',scale=alt.Scale(domain=[0,1]),axis=alt.Axis(format='%')),
+                tooltip=[alt.Tooltip('dt:T',title='GMT',format='%d %b %Y %H:%M'),alt.Tooltip('probability:Q',title='Estimated probability',format='.1%'),alt.Tooltip('predicted_class:N',title='Predicted class'),alt.Tooltip('evaluation_period:N',title='Evaluation period')])
+            trace=base.mark_line(color=TEAL,strokeWidth=2).encode(detail='segment:N')
+            points=base.mark_circle(size=26,opacity=.8).encode(color=alt.Color('predicted_class:N',scale=alt.Scale(domain=['Lower','Elevated'],range=[TEAL,ORANGE]),legend=alt.Legend(title='Predicted class')))
+            threshold=alt.Chart(pd.DataFrame({'cutoff':[CUT]})).mark_rule(color=ORANGE,strokeDash=[5,4]).encode(y='cutoff:Q')
+            chart((trace+points+threshold).properties(height=310))
+            st.caption("Dashed line: the model's 50% classification cut-off. The prediction is risk of the rolling 24-hour PM2.5 average exceeding 15 µg/m³, not a predicted concentration. Historical weather is used; probabilities are not independently calibrated.")
+            with st.expander("View hourly prediction results"):
+                result_ts=ts.drop(columns='segment')
+                st.dataframe(result_ts,hide_index=True,use_container_width=True,column_config={'probability':st.column_config.NumberColumn('Estimated probability',format='percent')})
+            download_frame('Download time-series predictions',ts.drop(columns='segment'),'airpulse_prediction_timeseries.csv',False)
+        st.divider()
+        st.subheader("Inspect an individual prediction")
         demo=st.selectbox("Prediction scenario",["Choose any held-out hour","Example • detected Elevated","Example • missed Elevated","Example • correct Lower"])
         if demo=="Choose any held-out hour":
             cols=st.columns(3)
@@ -228,7 +282,7 @@ elif page=="Risk Prediction":
     with batch:
         st.subheader('Predict from uploaded hourly data')
         st.write('Upload hourly measurements and weather for the same monitoring site, using the original units and GMT time convention. The system prepares all 45 required features and runs the saved model. The sample is real historical data.')
-        sample=pd.read_csv(ROOT/'data/hourly_source.csv.gz')
+        sample=pd.read_csv(resource('data','hourly_source.csv.gz'))
         example=sample.loc[(sample.dt>='2025-02-08')&(sample.dt<'2025-02-12'),RAW_COLUMNS]
         download_frame('Download sample input CSV',example,'sample_hourly_input.csv',False)
         st.caption('Use at least 49 consecutive hourly timestamps, preferably 72 or more. Weather through the target hour is required, including the 24-hour rolling weather window. If the target is in the future, those weather inputs would need forecasts. Never use unknown future pollutant observations.')
