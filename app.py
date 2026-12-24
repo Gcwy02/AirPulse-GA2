@@ -196,30 +196,24 @@ elif page=="Risk Prediction":
     replay,batch=st.tabs(["Historical replay","Upload hourly CSV"])
     with replay:
         st.caption("Replay uses held-out historical data and observed weather. This is not a live forecast or a validated operational warning service.")
-        st.subheader("Prediction time series")
-        st.caption("Choose a historical reporting date and how many calendar days to display. All times are GMT.")
+        st.subheader("Historical PM2.5 Risk Prediction")
         held_series=R[R.period.isin(['Test','Late check'])].sort_index()
-        first_day=held_series.index.min().date()
-        last_day=held_series.index.max().date()
-        control_date,control_period=st.columns(2)
-        with control_date:
-            reporting_date=st.date_input("Reporting date (as of)",value=last_day,min_value=first_day,max_value=last_day,key='reporting_date')
-        with control_period:
-            horizon_days=st.selectbox("Period",[1,2,3,7,14,30],index=3,format_func=lambda n:f"{n} day" if n==1 else f"{n} days",key='reporting_period')
-        window_direction=st.radio("Display window",["Ending on reporting date","Starting on reporting date (historical replay)"],horizontal=True,key='reporting_direction')
-        anchor=pd.Timestamp(reporting_date)
-        if window_direction=="Ending on reporting date":
+        # As-of date is derived from the latest eligible prediction, not today's date.
+        reporting_date=held_series.index.max().date()
+        with st.container(border=True):
+            st.metric("Reporting date (as of)",reporting_date.strftime('%d %B %Y'))
+            st.caption("Latest available historical prediction date · GMT")
+            horizon_days=st.selectbox("Period",[1,2,3,7,14,30],index=3,format_func=lambda n:"24 hours" if n==1 else "48 hours" if n==2 else f"{n} days",key='reporting_period')
+            anchor=pd.Timestamp(reporting_date)
             window_end=anchor+pd.Timedelta(days=1)
             window_start=window_end-pd.Timedelta(days=horizon_days)
-        else:
-            window_start=anchor
-            window_end=anchor+pd.Timedelta(days=horizon_days)
-            st.info("Forward historical replay scores each hour using the information assumed available at that hour, including observed weather. It is not a multi-day forecast issued on the reporting date.")
+            st.divider()
+            st.caption("Displayed historical prediction period")
+            st.markdown(f"**{window_start:%d %b %Y} – {anchor:%d %b %Y}**")
         period_rows=held_series.loc[(held_series.index>=window_start)&(held_series.index<window_end)]
-        st.caption(f"Requested window: {window_start:%d %b %Y, %H:%M} – {window_end-pd.Timedelta(hours=1):%d %b %Y, %H:%M} GMT.")
         expected_count=horizon_days*24
         if period_rows.empty:
-            st.warning("No complete held-out model inputs in this window. Choose another reporting date or longer period.")
+            st.warning("No complete held-out model inputs in this window. Choose a longer period.")
         else:
             period_probs=predict(X.loc[period_rows.index],B)
             ts=pd.DataFrame({'dt':period_rows.index,'probability':period_probs,'predicted_class':np.where(period_probs>=CUT,'Elevated','Lower'),'evaluation_period':period_rows.period.to_numpy()})
